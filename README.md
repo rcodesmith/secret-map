@@ -3,7 +3,7 @@
 Keep secrets in one store (Proton Pass first) and every project's config in git.
 `secretmap` renders each project's config from a committed **map** and **templates**,
 fetching only the secret values from the store, and delivers it to **destinations**:
-local env files, or remote secret managers. GitHub Actions secrets are the first
+local files, or remote secret managers. GitHub Actions secrets are the first
 remote destination; others (such as AWS) can be added the same way.
 
 - **One source per value.** Non-secret config is a literal in a committed template.
@@ -23,8 +23,8 @@ remote destination; others (such as AWS) can be added the same way.
 cargo install --path .
 cd my-project
 secretmap check                    # validate the map; reads no secrets
-secretmap pull --dry-run           # what would change in local files, by key name
-secretmap pull                     # write local env files
+secretmap pull --dry-run           # what would change in local files, by name only
+secretmap pull                     # write local files
 secretmap push --target production # send to a remote destination
 ```
 
@@ -56,7 +56,15 @@ github = { secret = "PACKAGE_TOKEN" }   # a repository secret
 ```
 
 Each target has one source (`template`, or `value` for a single secret) and one
-destination.
+destination. Two optional keys go with `template`:
+
+| Key          | Meaning |
+|--------------|---------|
+| `format`     | `"env"` (default) or `"text"`. See [Templates](#templates). It doesn't depend on the destination. |
+| `delimiters` | `text` only: what opens and closes a placeholder. Default: `["{{", "}}"]`. |
+
+secretmap versions without these keys refuse a map that uses them, because they
+refuse unknown fields.
 
 ## Destinations
 
@@ -91,10 +99,13 @@ credentials it receives, and a repository must not control that.
 
 ## Templates
 
+### Env files (`format = "env"`)
+
 Env-file syntax. A value that is exactly `<store>://<path>`, unquoted, is fetched;
 every other line, comments included, is copied as written. A reference to a store
 you have defined but the map doesn't declare is an error. Any other unfamiliar
-`scheme://` value is copied with a warning.
+`scheme://` value is copied with a warning, and so is a `{{pass://...}}` placeholder, which
+needs `format = "text"`.
 
 ```sh
 # config/local.env.tpl
@@ -107,6 +118,55 @@ Fetched values are quoted if they need it. `export KEY=...` stays exported. Valu
 that env-file parsers can't all read back unchanged are refused: multi-line values,
 values ending in `\` or containing `\\`, and values mixing `'` with `"`, `\`, `$` or
 a backtick.
+
+### Any other text (`format = "text"`)
+
+Any UTF-8 file, such as TOML, YAML, JSON or INI, with secrets inserted at placeholders:
+
+```toml
+[[target]]
+name = "credentials"
+format = "text"
+template = "config/credentials.toml.tpl"
+file = "credentials.toml"
+```
+
+```toml
+# config/credentials.toml.tpl
+["example:dev"]
+client_id = "example-dev"
+client_secret = "{{pass://Example-Dev/oauth/client_secret}}"
+other_secret = {{ pass://Example-Dev/other/password | json }}
+```
+
+- **`{{pass://...}}`** inserts the value as is. It must be non-empty and use only ASCII
+  letters, digits and `-_./+=`; anything else is refused. Put the placeholder inside
+  quotes if the format has them, since a bare `123` or `true` changes type.
+- **`{{ pass://... | json }}`** inserts a complete double-quoted string, escaped so that
+  JSON, TOML and YAML all read it back unchanged. It takes any value, including
+  multi-line ones. Don't put quotes around it.
+
+A placeholder must be on one line, and is replaced only if it starts with a declared
+store's scheme. Other delimited text, such as `{{ .Values.x }}` or `${{ github.sha }}`, is
+copied unchanged. A placeholder for a store you have defined but the map doesn't declare
+is an error. An unfamiliar `scheme://` placeholder, or a reference that isn't directly
+inside delimiters, is copied with a warning.
+
+Things to know:
+
+- secretmap doesn't know the file's comment syntax, so **placeholders in comments are
+  replaced too**. It doesn't check the syntax of the result either.
+- `|` always starts a filter and the first closing delimiter ends the placeholder, so a
+  path containing `|` or a delimiter can't be used here. Nor can one containing `"`, `{`
+  or `}`, which usually mean a closing delimiter is missing.
+- Delimiters must be two different strings without whitespace, control characters,
+  letters, digits, quotes, `|`, `:` or `/`. A single `-`, `_` or `.` is refused, but longer
+  ones such as `...` are fine.
+- Everything else is copied byte for byte from your working copy, line endings included.
+  If git converts line endings on checkout (`core.autocrlf`), set `eol` for the template
+  in `.gitattributes` to get the same output everywhere.
+- Stores drop one trailing newline from each value and refuse empty values, so a PEM key
+  arrives without its final newline.
 
 ## Safety rules
 
@@ -124,10 +184,17 @@ can change it. secretmap refuses to:
   copy, so you can edit and try a template before committing it;
 - push to a repository, account or region the map names. For `github`, values go only
   to `origin` on github.com;
-- overwrite a file it didn't generate, unless you pass `--force`;
-- print a secret. `--dry-run` and every message show key names only.
+- overwrite a file it didn't generate, or a generated text file edited since, unless you
+  pass `--force`;
+- print a secret. `--dry-run` and every message show only key names and references.
 
 Generated files are written atomically at mode 0600.
+
+Generated env files are recognized by their header. Text files have none, since not every
+format has comments, so `pull` keeps a salted digest of each one it writes in
+`.git/secretmap/pull-state.toml`. If the file doesn't match, or there's no digest, `pull`
+refuses to replace it without `--force`. That includes a target you switch from one
+format to the other.
 
 Remote secrets often can't be read back, so `push` keeps a salted digest of what it
 last pushed to each destination in `.git/secretmap/push-state.toml` and skips

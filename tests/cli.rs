@@ -71,7 +71,10 @@ impl Fixture {
         ]);
         fixture.write(".gitignore", ".env\n");
         fixture.write("config/local.env.tpl", LOCAL_TEMPLATE);
-        fixture.write("config/prod.env.tpl", "APP_ENV=prod\nSECRET=t://app/secret\n");
+        fixture.write(
+            "config/prod.env.tpl",
+            "APP_ENV=prod\nSECRET=t://app/secret\n",
+        );
         fixture.write("secretmap.toml", &fixture.default_map());
         fixture.commit();
         fixture
@@ -333,7 +336,10 @@ fn a_store_failure_writes_nothing() {
 fn push_sends_values_over_stdin_to_origin_and_skips_unchanged() {
     let f = Fixture::new();
     let out = f.ok(&["push"]);
-    assert!(out.contains("github targets go to acme/widgets (from origin)"), "{out}");
+    assert!(
+        out.contains("github targets go to acme/widgets (from origin)"),
+        "{out}"
+    );
     assert!(out.contains("production/ENV_FILE_CONTENT: pushed"), "{out}");
     assert!(out.contains("repo/BUILD_TOKEN: pushed"), "{out}");
     assert!(!out.contains("abc-123"), "{out}");
@@ -783,4 +789,320 @@ fn an_undefined_store_is_reported() {
     f.user_config("");
     let err = f.fails(&["check"]);
     assert!(err.contains("needs store t"), "{err}");
+}
+
+/// A committed text template, with extra map keys, going to `credentials.toml`
+/// or whatever `dest` says.
+fn text_template(f: &Fixture, text: &str, extra: &str, dest: &str) {
+    f.write(".gitignore", ".env\ncredentials.toml\n");
+    f.write("config/c.tpl", text);
+    f.write(
+        "secretmap.toml",
+        &(f.stores()
+            + &format!(
+                "[[target]]\nname=\"creds\"\nformat=\"text\"\ntemplate=\"config/c.tpl\"\n\
+                 {extra}\n{dest}\n"
+            )),
+    );
+    f.commit();
+}
+
+const TO_FILE: &str = "file=\"credentials.toml\"";
+
+const TOML_TEMPLATE: &str = "[\"example:dev\"]\nid = \"dev\"\nsecret = \"{{t://app/secret}}\"\n\
+                             other = {{ t://app/unquotable | json }}\n\n\
+                             [\"example:prod\"]\nid = \"prod\"\nsecret = \"{{t://app/secret}}\"\n\
+                             other = {{ t://app/backslash | json }}\n";
+
+#[test]
+fn a_toml_template_renders_to_the_right_values() {
+    let f = Fixture::new();
+    text_template(&f, TOML_TEMPLATE, "", TO_FILE);
+    for command in ["check", "list"] {
+        let out = f.ok(&[command]);
+        assert!(out.contains("config/c.tpl (3 references)"), "{out}");
+    }
+    let out = f.ok(&["pull"]);
+    assert!(
+        out.contains("wrote credentials.toml (3 references)"),
+        "{out}"
+    );
+    assert!(!out.contains("abc-123"), "{out}");
+    let path = f.repo.join("credentials.toml");
+    assert_eq!(mode(&path), 0o600);
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.starts_with("[\"example:dev\"]"), "{text}");
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    for (table, id, other) in [
+        ("example:dev", "dev", "a'b$c"),
+        ("example:prod", "prod", "ends-with\\"),
+    ] {
+        assert_eq!(parsed[table]["id"].as_str(), Some(id));
+        assert_eq!(parsed[table]["secret"].as_str(), Some("abc-123"));
+        assert_eq!(parsed[table]["other"].as_str(), Some(other));
+    }
+}
+
+#[test]
+fn an_unsafe_unfiltered_value_writes_nothing() {
+    let f = Fixture::new();
+    text_template(&f, "a = \"{{t://app/spaced}}\"\n", "", TO_FILE);
+    let out = f.run(&["pull"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("t://app/spaced") && err.contains("| json"),
+        "{err}"
+    );
+    assert!(!err.contains("has space"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("has space"));
+    assert!(!f.repo.join("credentials.toml").exists());
+    assert!(!f.repo.join(".git/secretmap").exists());
+}
+
+#[test]
+fn text_is_copied_byte_for_byte_and_values_are_not_expanded() {
+    let f = Fixture::new();
+    f.script(
+        "fake-store",
+        "#!/bin/sh\nprintf '%s\\n' '{{t://app/other}}'\n",
+    );
+    text_template(
+        &f,
+        "{{ .Values.x }}\r\n${{ github.sha }}\r\n<%t://app/secret | json%>\r\n\
+         {{t://app/secret}} end",
+        "delimiters=[\"<%\",\"%>\"]",
+        TO_FILE,
+    );
+    let out = f.run(&["pull"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Not inside this template's delimiters.
+    assert!(
+        stderr(&out).contains("line 4: a t:// reference"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("credentials.toml")).unwrap(),
+        "{{ .Values.x }}\r\n${{ github.sha }}\r\n\"{{t://app/other}}\"\r\n\
+         {{t://app/secret}} end"
+    );
+}
+
+#[test]
+fn bad_text_templates_are_refused() {
+    let f = Fixture::new();
+    for (text, expected) in [
+        ("\n{{t://app/secret", "line 2: "),
+        ("{{t://app/secret | upper}}", "unknown filter"),
+        ("{{pass://V/i/f}}", "doesn't declare"),
+    ] {
+        text_template(&f, text, "", TO_FILE);
+        let err = f.fails(&["check"]);
+        assert!(err.contains(expected), "{text}: {err}");
+    }
+}
+
+#[test]
+fn format_and_delimiters_are_validated() {
+    let f = Fixture::new();
+    let value = "value=\"t://app/secret\"\ngithub={secret=\"S\"}";
+    let template = "template=\"config/local.env.tpl\"\ngithub={secret=\"S\"}";
+    let pair = "delimiters=[\"<%\",\"%>\"]";
+    for (keys, expected) in [
+        (format!("format=\"text\"\n{value}"), "only to a template"),
+        (format!("format=\"env\"\n{value}"), "only to a template"),
+        (format!("{pair}\n{value}"), "only to a template"),
+        (format!("{pair}\n{template}"), "need format"),
+        (format!("format=\"env\"\n{pair}\n{template}"), "need format"),
+        (format!("format=\"yaml\"\n{template}"), "unknown variant"),
+        (
+            format!("format=\"text\"\ndelimiters=[\"%%\",\"%%\"]\n{template}"),
+            "must differ",
+        ),
+        (
+            format!("format=\"text\"\ndelimiters=[\"{{{{\"]\n{template}"),
+            "exactly two",
+        ),
+    ] {
+        let err = map_error(&f, &format!("[[target]]\nname=\"x\"\n{keys}\n"));
+        assert!(err.contains(expected), "{keys}: {err}");
+    }
+}
+
+#[test]
+fn pull_replaces_only_text_files_it_wrote() {
+    let f = Fixture::new();
+    text_template(&f, "a = \"{{t://app/secret}}\"\n", "", TO_FILE);
+    let path = f.repo.join("credentials.toml");
+    let state_path = f.repo.join(".git/secretmap/pull-state.toml");
+    let read = |path: &Path| fs::read(path).unwrap();
+
+    // A file with no recorded digest, not even UTF-8.
+    fs::write(&path, b"MINE \xff").unwrap();
+    let store = fs::read_to_string(f.bin.join("fake-store")).unwrap();
+    f.script(
+        "fake-store",
+        "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 9\n",
+    );
+    let err = f.fails(&["pull"]);
+    assert!(err.contains("no record"), "{err}");
+    assert!(err.contains("--dry-run --force"), "{err}");
+    assert!(
+        !f.bin.join("ran").exists(),
+        "must refuse before fetching anything"
+    );
+    f.script("fake-store", &store);
+
+    let out = f.ok(&["pull", "--dry-run", "--force"]);
+    assert!(out.contains("credentials.toml: would change"), "{out}");
+    assert!(out.contains("references: t://app/secret"), "{out}");
+    assert!(!out.contains("MINE") && !out.contains("abc-123"), "{out}");
+    assert_eq!(read(&path), b"MINE \xff");
+    assert!(!state_path.exists());
+
+    f.ok(&["pull", "--force"]);
+    assert_eq!(read(&path), b"a = \"abc-123\"\n");
+    assert_eq!(mode(&state_path), 0o600);
+    assert!(!fs::read_to_string(&state_path).unwrap().contains("abc-123"));
+
+    // An unchanged re-run, and one after a template edit, need no --force.
+    f.ok(&["pull"]);
+    assert!(f.ok(&["pull", "--dry-run"]).contains("no changes"));
+    f.write("config/c.tpl", "b = \"{{t://app/secret}}\"\n");
+    let state = read(&state_path);
+    assert!(f.ok(&["pull", "--dry-run"]).contains("would change"));
+    assert_eq!(read(&path), b"a = \"abc-123\"\n");
+    assert_eq!(read(&state_path), state);
+    f.ok(&["pull"]);
+    assert_eq!(read(&path), b"b = \"abc-123\"\n");
+
+    // A hand edit.
+    fs::write(&path, "b = \"edited\"\n").unwrap();
+    let err = f.fails(&["pull"]);
+    assert!(err.contains("has changed since"), "{err}");
+    assert!(!err.contains("edited"), "{err}");
+    assert_eq!(read(&path), b"b = \"edited\"\n");
+    f.ok(&["pull", "--force"]);
+    f.ok(&["pull"]);
+
+    // First write.
+    fs::remove_file(&path).unwrap();
+    assert!(f.ok(&["pull", "--dry-run"]).contains("would create"));
+    assert!(!path.exists());
+    f.ok(&["pull"]);
+    assert_eq!(read(&path), b"b = \"abc-123\"\n");
+}
+
+#[test]
+fn a_text_template_can_be_pushed() {
+    let f = Fixture::new();
+    text_template(
+        &f,
+        "{\"a\": {{t://app/spaced | json}}}",
+        "",
+        "github={secret=\"CREDS\"}",
+    );
+    let out = f.ok(&["push"]);
+    assert!(out.contains("repo/CREDS: pushed"), "{out}");
+    let log = f.gh_log();
+    assert!(
+        log.contains("\n{\"a\": \"has space\"}\nEND\n") && !log.contains("ARGS: {"),
+        "{log}"
+    );
+    assert!(f.ok(&["push"]).contains("unchanged"));
+    f.write("config/c.tpl", "edited");
+    assert!(f.fails(&["push"]).contains("uncommitted changes"));
+}
+
+#[test]
+fn overlapping_pulls_keep_each_others_records() {
+    let f = Fixture::new();
+    f.write(".gitignore", ".env\na.txt\nb.txt\n");
+    f.write("config/c.tpl", "{{t://app/secret}}");
+    let target = |name: &str| {
+        format!(
+            "[[target]]\nname=\"{name}\"\nformat=\"text\"\ntemplate=\"config/c.tpl\"\n\
+             file=\"{name}.txt\"\n"
+        )
+    };
+    f.write(
+        "secretmap.toml",
+        &(f.stores() + &target("a") + &target("b")),
+    );
+    f.commit();
+    // While `a` is being fetched, another pull writes `b`.
+    f.script(
+        "fake-store",
+        &format!(
+            "#!/bin/sh\n[ -n \"$NESTED\" ] || NESTED=1 {} pull --target b >&2 || exit 1\n\
+             echo abc\n",
+            env!("CARGO_BIN_EXE_secretmap")
+        ),
+    );
+    f.ok(&["pull", "--target", "a"]);
+    assert!(f.repo.join("b.txt").exists());
+    f.script("fake-store", "#!/bin/sh\necho abc\n");
+    f.ok(&["pull"]);
+}
+
+#[test]
+fn a_damaged_pull_state_stops_before_anything_is_written() {
+    let f = Fixture::new();
+    text_template(&f, "{{t://app/secret}}", "", TO_FILE);
+    f.write(".git/secretmap/pull-state.toml", "not toml");
+    let err = f.fails(&["pull", "--force"]);
+    assert!(
+        err.contains("pull-state.toml") && err.contains("delete it"),
+        "{err}"
+    );
+    assert!(!f.repo.join("credentials.toml").exists());
+    fs::remove_file(f.repo.join(".git/secretmap/pull-state.toml")).unwrap();
+    f.ok(&["pull"]);
+}
+
+#[test]
+fn placeholders_in_an_env_template_are_copied_with_a_warning() {
+    let f = Fixture::new();
+    one_template(
+        &f,
+        "A=\"{{t://app/secret}}\"\nB=x{{ pass://V/i/f | json }}\nC={{ .Values.x }}\n",
+        "file=\".env\"",
+    );
+    let out = f.run(&["pull"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("A is copied as written, because {{t://...}}"),
+        "{err}"
+    );
+    assert!(
+        err.contains("B is copied as written, because {{pass://...}}"),
+        "{err}"
+    );
+    assert!(!err.contains("C is copied"), "{err}");
+    assert!(fs::read_to_string(f.env_file()).unwrap().ends_with(
+        "\nA=\"{{t://app/secret}}\"\nB=x{{ pass://V/i/f | json }}\nC={{ .Values.x }}\n"
+    ));
+}
+
+#[test]
+fn an_edit_made_during_the_fetch_is_kept() {
+    let f = Fixture::new();
+    text_template(&f, "{{t://app/secret}}", "", TO_FILE);
+    let path = f.repo.join("credentials.toml");
+    let store = format!(
+        "#!/bin/sh\nprintf edited > '{}'\necho abc\n",
+        path.display()
+    );
+    // Both a file that appears during the fetch and one that changes.
+    for expected in ["no record", "has changed since"] {
+        f.script("fake-store", &store);
+        let err = f.fails(&["pull"]);
+        assert!(err.contains(expected), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+        f.script("fake-store", "#!/bin/sh\necho abc\n");
+        f.ok(&["pull", "--force"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "abc");
+    }
 }
