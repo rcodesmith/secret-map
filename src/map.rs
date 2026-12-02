@@ -17,14 +17,15 @@ use serde::Deserialize;
 use crate::dest::{GithubSecret, Remote};
 use crate::repo;
 use crate::store::{is_scheme_name, Reference, Schemes};
-use crate::template::Template;
+use crate::template::{AnyTemplate, Template};
+use crate::text::{Delimiters, TextTemplate};
 
 /// The store available without any user configuration.
 const BUILTIN_STORE: &str = "pass";
 
 /// URL schemes that commonly appear in plain config values; a store with one
 /// of these names would turn ordinary URLs into secret lookups.
-const RESERVED_SCHEMES: &[&str] = &[
+pub const RESERVED_SCHEMES: &[&str] = &[
     "http",
     "https",
     "ws",
@@ -63,13 +64,27 @@ struct RawMap {
 #[serde(deny_unknown_fields)]
 struct RawTarget {
     name: String,
-    /// A committed env-file template, relative to the repository root.
+    /// A committed template, relative to the repository root.
     template: Option<PathBuf>,
+    /// The template's format. Default: env.
+    format: Option<Format>,
+    /// What opens and closes a placeholder in a text template.
+    delimiters: Option<Vec<String>>,
     /// A single reference, such as `pass://vault/item/field`.
     value: Option<String>,
     // Destinations: a local file, or one of the remote kinds in `dest`.
     file: Option<PathBuf>,
     github: Option<GithubSecret>,
+}
+
+/// How a template is parsed and rendered.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Format {
+    /// `KEY=value` lines.
+    Env,
+    /// Any UTF-8 text, with delimited placeholders.
+    Text,
 }
 
 /// Stores a map uses when it doesn't list any: just the built-in one.
@@ -143,15 +158,18 @@ pub struct Target {
 
 /// Where a target's value comes from.
 pub enum Source {
-    /// An env-file template, rendered with its references filled in.
-    Template { path: PathBuf, template: Template },
+    /// A template, rendered with its references filled in.
+    Template {
+        path: PathBuf,
+        template: AnyTemplate,
+    },
     /// One secret, used as is.
     Value(Reference),
 }
 
 /// Where a target's value goes.
 pub enum Dest {
-    /// A local env file, written by `pull`.
+    /// A local file, written by `pull`.
     File(PathBuf),
     /// Somewhere `push` sends the value.
     Remote(Remote),
@@ -249,22 +267,15 @@ impl Map {
         Ok(Map { stores, targets })
     }
 
-    /// Template literals that look like references to a store nobody defined.
-    /// They might be real URLs, so they're reported rather than refused.
+    /// Every template's warnings, with the template's path.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for target in &self.targets {
             let Source::Template { path, template } = &target.source else {
                 continue;
             };
-            for (key, scheme) in template.literal_schemes() {
-                if !RESERVED_SCHEMES.contains(&scheme) {
-                    warnings.push(format!(
-                        "{}: {key} is copied as written, because {scheme}:// isn't a store \
-                         this map declares",
-                        path.display()
-                    ));
-                }
+            for warning in template.warnings() {
+                warnings.push(format!("{}: {warning}", path.display()));
             }
         }
         warnings
@@ -327,6 +338,19 @@ fn build_target(root: &Path, schemes: &Schemes, raw: RawTarget) -> Result<Target
         bail!("target names may use only letters, digits, '-' and '_'");
     }
 
+    if raw.value.is_some() && (raw.format.is_some() || raw.delimiters.is_some()) {
+        bail!("format and delimiters apply only to a template, not a value");
+    }
+    let format = raw.format.unwrap_or(Format::Env);
+    if format == Format::Env && raw.delimiters.is_some() {
+        bail!("delimiters need format = \"text\"");
+    }
+    let delimiters = raw
+        .delimiters
+        .map(Delimiters::new)
+        .transpose()?
+        .unwrap_or_default();
+
     let source = match (raw.template, raw.value) {
         (Some(path), None) => {
             let full = repo::resolve_in_repo(root, &path)?;
@@ -337,8 +361,13 @@ fn build_target(root: &Path, schemes: &Schemes, raw: RawTarget) -> Result<Target
             }
             let text =
                 fs::read_to_string(&full).with_context(|| format!("reading {}", path.display()))?;
-            let template = Template::parse(&text, schemes)
-                .with_context(|| format!("template {}", path.display()))?;
+            let template = match format {
+                Format::Env => Template::parse(&text, schemes).map(AnyTemplate::Env),
+                Format::Text => {
+                    TextTemplate::parse(&text, &delimiters, schemes).map(AnyTemplate::Text)
+                }
+            }
+            .with_context(|| format!("template {}", path.display()))?;
             Source::Template { path, template }
         }
         (None, Some(value)) => {

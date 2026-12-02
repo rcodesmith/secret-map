@@ -1,5 +1,5 @@
 //! secretmap: render a project's config from a committed map and templates,
-//! pulling secret values from a pluggable store, and deliver it to local env
+//! pulling secret values from a pluggable store, and deliver it to local
 //! files (`pull`) or remote destinations such as GitHub secrets (`push`).
 
 mod dest;
@@ -7,6 +7,7 @@ mod map;
 mod repo;
 mod store;
 mod template;
+mod text;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 
 use map::{Dest, Map, Source, Target};
 use store::Reference;
+use template::AnyTemplate;
 
 /// Command-line arguments.
 #[derive(Parser)]
@@ -51,7 +53,7 @@ struct RunArgs {
     #[arg(long = "target", value_name = "NAME")]
     targets: Vec<String>,
 
-    /// Report what would change, by key name only. Still reads the store.
+    /// Report what would change, by key or reference name only. Still reads the store.
     #[arg(long)]
     dry_run: bool,
 
@@ -132,7 +134,7 @@ fn list(map: &Map) {
 fn describe(target: &Target) -> String {
     let source = match &target.source {
         Source::Template { path, template } => {
-            format!("{} ({} keys)", path.display(), template.keys().len())
+            format!("{} ({})", path.display(), template.summary())
         }
         Source::Value(reference) => reference.to_string(),
     };
@@ -144,7 +146,8 @@ fn describe(target: &Target) -> String {
 }
 
 /// `pull`: render the selected file targets and write them. Without
-/// `--force`, refuses to replace a file that lacks secretmap's header.
+/// `--force`, refuses to replace an env file that lacks secretmap's header, or
+/// a text file that isn't exactly what secretmap last wrote there.
 fn pull(root: &Path, map: &Map, args: &RunArgs) -> Result<()> {
     let targets = select(map, &args.targets, true)?;
     if targets.is_empty() {
@@ -152,12 +155,22 @@ fn pull(root: &Path, map: &Map, args: &RunArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Loaded even with --force, so a damaged state file stops the run before
+    // anything is written. Runs with only env targets don't need it.
+    let state = if targets.iter().any(|target| text_template(target).is_some()) {
+        Some(dest::State::load_pull(&repo::git_dir(root)?)?)
+    } else {
+        None
+    };
+
     // Refuse before asking for any credential.
     if !args.force {
         for target in &targets {
             let rel = target.file().expect("selected file targets");
             let path = root.join(rel);
-            if path.exists() {
+            if let (Some(_), Some(state)) = (text_template(target), &state) {
+                check_unedited(target, rel, &path, state)?;
+            } else if path.exists() {
                 let existing = Zeroizing::new(
                     fs::read_to_string(&path)
                         .with_context(|| format!("reading {}", rel.display()))?,
@@ -184,6 +197,26 @@ fn pull(root: &Path, map: &Map, args: &RunArgs) -> Result<()> {
     for (target, body) in rendered {
         let rel = target.file().expect("selected file targets");
         let path = root.join(rel);
+        if let Some(template) = text_template(target) {
+            if args.dry_run {
+                print_text_change(rel, &path, &body, template)?;
+                continue;
+            }
+            // Loaded and checked again, since the fetch may have waited a long
+            // time for a token: another pull may have recorded files, and this
+            // one may have been edited.
+            let mut state = dest::State::load_pull(&repo::git_dir(root)?)?;
+            if !args.force {
+                check_unedited(target, rel, &path, &state)?;
+            }
+            repo::write_private(&path, body.as_bytes())?;
+            // After the write: if this fails, the next pull refuses the file
+            // rather than trusting one secretmap may not have written.
+            state.record_written(rel, state.digest(body.as_bytes()));
+            state.save()?;
+            println!("wrote {} ({})", rel.display(), template.summary());
+            continue;
+        }
         if args.dry_run {
             print_diff(rel, &path, &body)?;
             continue;
@@ -196,6 +229,43 @@ fn pull(root: &Path, map: &Map, args: &RunArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The target's template, if it's a text one.
+fn text_template(target: &Target) -> Option<&AnyTemplate> {
+    match &target.source {
+        Source::Template { template, .. } if template.is_text() => Some(template),
+        _ => None,
+    }
+}
+
+/// The contents of `path`, or `None` if it doesn't exist. Bytes, since a file
+/// where a text target goes can be anything.
+fn read_existing(rel: &Path, path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", rel.display()))?;
+    Ok(Some(Zeroizing::new(bytes)))
+}
+
+/// Refuse to replace a text target's file unless it's exactly what secretmap
+/// last wrote there.
+fn check_unedited(target: &Target, rel: &Path, path: &Path, state: &dest::State) -> Result<()> {
+    let Some(existing) = read_existing(rel, path)? else {
+        return Ok(());
+    };
+    let reason = match state.last_written(rel) {
+        Some(digest) if digest == state.digest(&existing) => return Ok(()),
+        Some(_) => "has changed since secretmap wrote it",
+        None => "exists and secretmap has no record of writing it",
+    };
+    bail!(
+        "{} {reason}. See whether it would change (secretmap pull --dry-run --force --target \
+         {}), then re-run with --force to replace it",
+        rel.display(),
+        target.name
+    );
 }
 
 /// `push`: render the selected remote targets and send each one whose value
@@ -317,7 +387,7 @@ fn fetch(map: &Map, targets: &[&Target]) -> Result<BTreeMap<Reference, Zeroizing
 }
 
 /// A target's final value: a rendered template (with the generated-file
-/// header if it goes to a file), or the single fetched value.
+/// header if it's an env file), or the single fetched value.
 fn render(
     target: &Target,
     secrets: &BTreeMap<Reference, Zeroizing<String>>,
@@ -325,7 +395,7 @@ fn render(
     match &target.source {
         Source::Template { path, template } => {
             let body = template.render(secrets)?;
-            if target.is_file() {
+            if target.is_file() && !template.is_text() {
                 let mut out = Zeroizing::new(template::header(path, &target.name));
                 out.push_str(&body);
                 Ok(out)
@@ -340,7 +410,30 @@ fn render(
     }
 }
 
-/// For `pull --dry-run`: which keys a write would add, remove or change.
+/// For `pull --dry-run` of a text target: whether a write would change the
+/// file, and the references used. Never prints anything from either version.
+fn print_text_change(rel: &Path, path: &Path, body: &str, template: &AnyTemplate) -> Result<()> {
+    let change = match read_existing(rel, path)? {
+        None => "would create",
+        Some(existing) if existing.as_slice() == body.as_bytes() => "no changes",
+        Some(_) => "would change",
+    };
+    println!("{}: {change}", rel.display());
+    let references: BTreeSet<String> = template
+        .references()
+        .iter()
+        .map(Reference::to_string)
+        .collect();
+    if !references.is_empty() {
+        println!(
+            "  references: {}",
+            join(references.iter().map(String::as_str))
+        );
+    }
+    Ok(())
+}
+
+/// For `pull --dry-run` of an env target: which keys a write would add, remove or change.
 /// Never prints values, nor names of keys only the existing file has.
 fn print_diff(rel: &Path, path: &Path, body: &str) -> Result<()> {
     let existing = if path.exists() {
